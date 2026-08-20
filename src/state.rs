@@ -46,6 +46,10 @@ pub enum Link {
     Connecting,
     /// Connected and receiving readings.
     Streaming,
+    /// Connected, but the band is sending nothing usable. It reports zero
+    /// while it cannot find a pulse, which is what happens when it is not
+    /// being worn.
+    Searching,
     /// The connection dropped and will be retried.
     Reconnecting { attempt: u32, retry_in_seconds: u64 },
     /// Gave up. The reason is written for a person to read.
@@ -237,6 +241,12 @@ impl AppState {
     /// Works out what the widget should be showing right now.
     pub fn display(&self) -> WidgetState {
         let link = self.link();
+
+        // The band is there and talking; it just has nothing to report.
+        if link == Link::Searching {
+            return WidgetState::NoContact;
+        }
+
         if !link.is_live() {
             return WidgetState::Offline;
         }
@@ -347,6 +357,28 @@ mod tests {
         state.set_link(Link::Streaming);
         state.push_sample(72, Contact::NotDetected);
         assert_eq!(state.display(), WidgetState::NoContact);
+    }
+
+    #[test]
+    fn a_band_that_cannot_find_a_pulse_reads_as_no_contact() {
+        let state = state(60);
+        state.set_link(Link::Searching);
+        assert_eq!(
+            state.display(),
+            WidgetState::NoContact,
+            "the band is connected, it just has nothing to report"
+        );
+    }
+
+    #[test]
+    fn finding_a_pulse_again_goes_back_to_live() {
+        let state = state(60);
+        state.set_link(Link::Searching);
+        assert_eq!(state.display(), WidgetState::NoContact);
+
+        state.set_link(Link::Streaming);
+        state.push_sample(74, Contact::Detected);
+        assert_eq!(state.display(), WidgetState::Live);
     }
 
     #[test]

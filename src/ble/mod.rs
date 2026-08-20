@@ -9,7 +9,7 @@ pub mod measurement;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bluest::btuuid::{characteristics, services};
-use bluest::{Adapter, Characteristic, Device, DeviceId};
+use bluest::{Adapter, Characteristic, ConnectionEvent, Device, DeviceId};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 use crate::error::{BleError, classify};
 use crate::state::{AppState, Link};
 
-use measurement::{Contact, Measurement};
+use measurement::Measurement;
 
 /// How long the setup waits for a band to show up.
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -33,11 +33,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const SCAN_STOP_GRACE: Duration = Duration::from_millis(300);
 /// How long to wait for the saved device to reappear before scanning instead.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Silence longer than this means the link is dead even if nobody said so.
-const NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Silence longer than this means the link is dead.
+///
+/// This is the mechanism that actually catches a dropped connection. When the
+/// link goes away the notification stream neither ends nor errors: it simply
+/// stops producing readings. BlueZ did not report the drop through
+/// [`ConnectionEvent`] either, so without a deadline here the program would
+/// wait forever on a connection that is never coming back.
+///
+/// Bands send about one reading a second, so this is many times longer than a
+/// healthy gap while still noticing a real drop quickly.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(15);
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// The band chosen during setup.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub id: DeviceId,
+    pub name: Option<String>,
+}
 
 /// A band found while scanning.
 #[derive(Debug, Clone)]
@@ -217,7 +233,7 @@ pub async fn first_reading(device: &Device, timeout: Duration) -> Result<u16, Bl
 }
 
 /// Reads from the band until told to stop, reconnecting as often as needed.
-pub async fn run(adapter: Adapter, target: DeviceId, state: AppState, shutdown: CancellationToken) {
+pub async fn run(adapter: Adapter, target: Target, state: AppState, shutdown: CancellationToken) {
     let mut backoff = Backoff::default();
 
     loop {
@@ -244,7 +260,7 @@ pub async fn run(adapter: Adapter, target: DeviceId, state: AppState, shutdown: 
                 }
             }
             Err(err) => {
-                warn!(%err, "lost the connection to the band");
+                warn!(%err, "could not reach the band");
                 if matches!(err, BleError::NotAuthorized) {
                     state.set_link(Link::Failed {
                         reason: "the band is not paired with this computer".into(),
@@ -285,7 +301,7 @@ enum Ended {
 
 async fn session(
     adapter: &Adapter,
-    target: &DeviceId,
+    target: &Target,
     state: &AppState,
     shutdown: &CancellationToken,
 ) -> Result<Ended, BleError> {
@@ -302,6 +318,17 @@ async fn session(
     let characteristic = measurement_characteristic(&device).await?;
     let mut updates = characteristic.notify().await.map_err(classify)?;
 
+    // A faster signal than the notification deadline where it works, but not
+    // to be relied on: BlueZ stayed silent through a forced disconnect during
+    // testing, so [`NOTIFY_TIMEOUT`] remains the real safety net.
+    let mut connection = match adapter.device_connection_events(&device).await {
+        Ok(stream) => Some(stream),
+        Err(err) => {
+            debug!(%err, "connection events are not available on this platform");
+            None
+        }
+    };
+
     info!(device = %device.id(), "receiving heart rate readings");
     state.set_link(Link::Streaming);
 
@@ -309,6 +336,25 @@ async fn session(
         let next = tokio::select! {
             biased;
             () = shutdown.cancelled() => break Ended::Shutdown,
+
+            event = async {
+                let stream = connection.as_mut().expect("only polled while present");
+                stream.next().await
+            }, if connection.is_some() => {
+                match event {
+                    Some(ConnectionEvent::Disconnected) => {
+                        debug!("the system reported the band as disconnected");
+                        break Ended::LinkLost;
+                    }
+                    Some(ConnectionEvent::Connected) => continue,
+                    // Stop polling an exhausted stream, or the select would spin.
+                    None => {
+                        connection = None;
+                        continue;
+                    }
+                }
+            }
+
             next = tokio::time::timeout(NOTIFY_TIMEOUT, updates.next()) => next,
         };
 
@@ -342,25 +388,27 @@ fn handle_payload(payload: &[u8], state: &AppState) {
 
 fn record(reading: Measurement, state: &AppState) {
     if !reading.is_plausible() {
-        // Bands send 0 while they hunt for a pulse. Publishing that would make
-        // the widget flash zero between real readings.
+        // Bands send zero while they hunt for a pulse, which is what a band
+        // sitting on a desk sends forever. Publishing it would make the widget
+        // flash zero, and dropping it silently would leave both the widget and
+        // the console claiming everything is fine.
         debug!(bpm = reading.bpm, "ignoring an implausible reading");
-        if reading.contact.is_lost() {
-            state.push_sample(0, Contact::NotDetected);
-        }
+        state.set_link(Link::Searching);
         return;
     }
 
+    state.set_link(Link::Streaming);
     state.push_sample(reading.bpm, reading.contact);
 }
 
-/// Finds the saved device, falling back to a scan when it cannot be opened.
-async fn resolve(
-    adapter: &Adapter,
-    target: &DeviceId,
-    state: &AppState,
-) -> Result<Device, BleError> {
-    match tokio::time::timeout(OPEN_TIMEOUT, adapter.open_device(target)).await {
+/// Finds the saved band, falling back to a scan when it cannot be opened
+/// directly.
+///
+/// The fallback only accepts a device that is recognisably the same band. A
+/// heart rate monitor belonging to someone else in the room is a real
+/// possibility, and silently streaming from it would be worse than failing.
+async fn resolve(adapter: &Adapter, target: &Target, state: &AppState) -> Result<Device, BleError> {
+    match tokio::time::timeout(OPEN_TIMEOUT, adapter.open_device(&target.id)).await {
         Ok(Ok(device)) => return Ok(device),
         Ok(Err(err)) => debug!(%err, "could not open the saved device"),
         Err(_) => debug!("opening the saved device timed out"),
@@ -370,17 +418,26 @@ async fn resolve(
     state.set_link(Link::Scanning);
 
     let found = discover(adapter, SCAN_TIMEOUT).await?;
+
     let chosen = found
         .iter()
-        .find(|candidate| &candidate.id == target)
-        .or_else(|| found.first())
+        .find(|candidate| candidate.id == target.id)
+        .or_else(|| {
+            // Bands can come back under a new address. Matching on the name
+            // recovers from that without picking up a stranger's device.
+            target.name.as_ref().and_then(|wanted| {
+                found
+                    .iter()
+                    .find(|candidate| candidate.name.as_ref() == Some(wanted))
+            })
+        })
         .ok_or(BleError::DeviceNotFound)?;
 
-    if &chosen.id != target {
+    if chosen.id != target.id {
         warn!(
-            expected = %target,
+            expected = %target.id,
             using = %chosen.id,
-            "the saved band was not found; using the heart rate device that was"
+            "the band is using a new address"
         );
     }
 

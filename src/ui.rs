@@ -17,7 +17,7 @@ use crate::error::Explain;
 pub fn banner() {
     let name = style("Mi Band heart rate").bold();
     let version = style(format!("v{}", env!("CARGO_PKG_VERSION"))).dim();
-    println!("\n{name} {version}\n");
+    println!("\n{name} {version}");
 }
 
 /// A section heading, e.g. "Setup".

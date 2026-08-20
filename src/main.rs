@@ -108,14 +108,16 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     if cli.simulate {
         tasks.spawn(simulate::run(state.clone(), shutdown.clone()));
     } else {
-        let device = config
+        let saved = config
             .device
             .as_ref()
-            .expect("setup guarantees a device outside simulate mode")
-            .id
-            .clone();
+            .expect("setup guarantees a device outside simulate mode");
+        let target = ble::Target {
+            id: saved.id.clone(),
+            name: saved.name.clone(),
+        };
         let adapter = ble::adapter().await?;
-        tasks.spawn(ble::run(adapter, device, state.clone(), shutdown.clone()));
+        tasks.spawn(ble::run(adapter, target, state.clone(), shutdown.clone()));
     }
 
     wait_for_stop(&shutdown).await;
@@ -211,6 +213,9 @@ async fn announce(state: AppState, shutdown: CancellationToken) {
                     continue;
                 }
                 describe(&snapshot.link);
+                // Announce the next real reading again, so recovering from a
+                // gap is as visible as falling into one.
+                seen_a_reading = false;
                 reported = Some(snapshot.link.clone());
             }
             Ok(state::Event::Sample(snapshot)) => {
@@ -231,12 +236,16 @@ fn describe(link: &Link) {
         Link::Scanning => ui::info("Looking for your band..."),
         Link::Connecting => ui::info("Connecting to your band..."),
         Link::Streaming => info!("connected"),
+        Link::Searching => {
+            ui::warn("The band is connected but not reading a pulse.");
+            ui::detail("Put it back on your wrist; it will pick up again on its own.");
+        }
         Link::Simulated => {}
         Link::Reconnecting {
             attempt,
             retry_in_seconds,
         } => ui::warn(format!(
-            "Lost the band. Trying again in {retry_in_seconds} s (attempt {attempt})."
+            "Cannot reach the band. Trying again in {retry_in_seconds} s (attempt {attempt})."
         )),
         Link::Failed { reason } => ui::warn(format!("Not connected: {reason}.")),
     }
