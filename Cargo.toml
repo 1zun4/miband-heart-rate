@@ -1,18 +1,61 @@
 [package]
 name = "miband-heart-rate"
-authors = ["Tnze"]
 version = "0.1.0"
-edition = "2021"
-repository = "https://github.com/Tnze/miband-heart-rate"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+edition = "2024"
+rust-version = "1.88"
+authors = ["Tnze", "Izuna Seikatsu <izuna.seikatsu@ccbluex.net>"]
+description = "Reads the heart rate broadcast from a Xiaomi Smart Band and serves it as an OBS overlay and OSC messages."
+repository = "https://github.com/1zun4/miband-heart-rate"
+homepage = "https://github.com/1zun4/miband-heart-rate"
+license = "MIT"
+readme = "README.md"
+keywords = ["heart-rate", "bluetooth", "obs", "osc", "miband"]
+categories = ["command-line-utilities", "hardware-support", "visualization"]
+include = [
+    "src/**/*.rs",
+    "templates/**/*",
+    "assets/**/*",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+]
 
 [dependencies]
-warp = "0.3.7"
-tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread"] }
-bluest = "0.6.8"
-futures-lite = "2.6.0"
-serde = { version = "1.0.219", features = ["derive"] }
-rosc = "0.10"
+askama = "0.16.0"
+axum = "0.8.9"
+bluest = { version = "0.6.9", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
-dialoguer = "0.11"
+console = "0.16"
+dialoguer = "0.12"
+directories = "6.0"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rosc = "0.11"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", default-features = false }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1.1"
+tower-http = { version = "0.7", features = ["set-header", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread", "test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+todo = "warn"
+unwrap_used = "warn"

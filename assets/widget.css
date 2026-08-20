@@ -1,0 +1,281 @@
+/*
+ * Heart rate widget.
+ *
+ * Everything you are likely to want to change is a custom property on :root.
+ * Set them from the "Custom CSS" box of an OBS browser source; anything you
+ * put there is applied after this file.
+ *
+ * The class names below are stable and safe to target.
+ */
+
+:root {
+  /* Overall scale. The gauge is a square of this size. */
+  --hr-size: 240px;
+
+  /* Colour */
+  --hr-accent: #ff5470;
+  --hr-fg: #ffffff;
+  --hr-muted: rgba(255, 255, 255, 0.55);
+  --hr-track: rgba(255, 255, 255, 0.16);
+  --hr-bg: transparent;
+
+  /* Keeps the widget readable over light footage. Set both to none to drop it. */
+  --hr-halo: 0 1px 3px rgba(0, 0, 0, 0.6);
+  --hr-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+
+  /* Type */
+  --hr-font: "SF Pro Display", -apple-system, BlinkMacSystemFont,
+    "Segoe UI Variable Display", "Segoe UI", Inter, Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+  --hr-label-font: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+  --hr-value-size: calc(var(--hr-size) * 0.3);
+  --hr-value-weight: 600;
+  --hr-label-size: calc(var(--hr-size) * 0.052);
+
+  /* Ring. These are shares of the widget size, so the ring keeps its
+     proportions when --hr-size changes. 1 unit is one hundredth of --hr-size. */
+  --hr-ring-width: 1.8;
+  --hr-ring-track-width: 0.6;
+  --hr-dot-size: 5;
+
+  /* History strip */
+  --hr-history-height: calc(var(--hr-size) * 0.24);
+  --hr-line-width: 1.5px;
+  --hr-fill-opacity: 0.1;
+
+  /* Spacing */
+  --hr-gap: calc(var(--hr-size) * 0.06);
+
+  /* Beat indicator. Set --hr-pulse-scale to 1 to hold it still. */
+  --hr-pulse-scale: 1.9;
+  --hr-pulse-duration: 1s;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--hr-bg);
+  font-family: var(--hr-font);
+  color: var(--hr-fg);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------------------------------------------------------------- widget */
+
+.hr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--hr-gap);
+  width: var(--hr-size);
+}
+
+/* ----------------------------------------------------------------- gauge */
+
+.hr__gauge {
+  position: relative;
+  width: var(--hr-size);
+  height: var(--hr-size);
+  display: grid;
+  place-items: center;
+}
+
+.hr__ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  overflow: visible;
+  filter: var(--hr-shadow);
+}
+
+.hr__ring-track {
+  fill: none;
+  stroke: var(--hr-track);
+  stroke-width: var(--hr-ring-track-width);
+}
+
+/* The circle carries pathLength="100", so the dash values below are simply
+   percentages of the way round. */
+.hr__ring-fill {
+  fill: none;
+  stroke: var(--hr-accent);
+  stroke-width: var(--hr-ring-width);
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  transition: stroke-dashoffset 400ms cubic-bezier(0.22, 1, 0.36, 1),
+    stroke 300ms linear;
+}
+
+/* The one moving part: a mark on the ring at the current reading. */
+.hr__ring-dot {
+  fill: var(--hr-accent);
+  r: calc(var(--hr-dot-size) / 2 * 1px);
+  transition: cx 400ms cubic-bezier(0.22, 1, 0.36, 1),
+    cy 400ms cubic-bezier(0.22, 1, 0.36, 1), fill 300ms linear;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hr-beat var(--hr-pulse-duration) ease-out infinite;
+}
+
+@keyframes hr-beat {
+  0% {
+    transform: scale(var(--hr-pulse-scale));
+    opacity: 0.45;
+  }
+  30%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.hr__readout {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(var(--hr-size) * 0.012);
+  line-height: 1;
+  text-shadow: var(--hr-halo);
+}
+
+.hr__value {
+  font-size: var(--hr-value-size);
+  font-weight: var(--hr-value-weight);
+  letter-spacing: -0.045em;
+  /* Letter spacing is added after the last glyph too; take it back so the
+     number sits optically centred in the ring. */
+  margin-right: -0.045em;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  transition: color 300ms linear, opacity 300ms linear;
+}
+
+.hr__unit,
+.hr__status,
+.hr__scale {
+  font-family: var(--hr-label-font);
+  font-size: var(--hr-label-size);
+  text-transform: uppercase;
+  letter-spacing: 0.18em;
+  color: var(--hr-muted);
+  text-shadow: var(--hr-halo);
+}
+
+.hr__unit {
+  margin-right: -0.18em; /* as above, for the tracking on the last letter */
+}
+
+/* ---------------------------------------------------------------- status */
+
+.hr__status {
+  color: var(--hr-accent);
+  margin-top: calc(var(--hr-gap) * -0.5);
+}
+
+/* Nothing to explain while the reading is live. */
+.hr[data-state="live"] .hr__status {
+  display: none;
+}
+
+/* --------------------------------------------------------------- history */
+
+.hr__history {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--hr-size) * 0.022);
+}
+
+.hr__spark {
+  width: 100%;
+  height: var(--hr-history-height);
+  display: block;
+  overflow: visible;
+  filter: var(--hr-shadow);
+}
+
+.hr__spark-area {
+  fill: var(--hr-accent);
+  opacity: var(--hr-fill-opacity);
+  stroke: none;
+  transition: opacity 300ms linear;
+}
+
+.hr__spark-line {
+  fill: none;
+  stroke: var(--hr-accent);
+  stroke-width: var(--hr-line-width);
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 300ms linear;
+}
+
+.hr__spark-baseline {
+  stroke: var(--hr-track);
+  stroke-width: 1px;
+  vector-effect: non-scaling-stroke;
+}
+
+.hr__scale {
+  display: flex;
+  justify-content: space-between;
+  letter-spacing: 0.14em;
+}
+
+/* ---------------------------------------------------------------- states */
+
+/* Band is connected but off the wrist: the number is real but not a pulse. */
+.hr[data-state="no-contact"] {
+  --hr-accent: var(--hr-muted);
+}
+
+/* Connected, nothing arriving. Keep the shape, drop the certainty. */
+.hr[data-state="stale"] {
+  --hr-accent: var(--hr-muted);
+}
+
+.hr[data-state="stale"] .hr__value {
+  opacity: 0.45;
+}
+
+/* Not connected at all. */
+.hr[data-state="offline"] {
+  --hr-accent: var(--hr-track);
+}
+
+.hr[data-state="offline"] .hr__value {
+  color: var(--hr-muted);
+}
+
+.hr[data-state="offline"] .hr__status {
+  color: var(--hr-muted);
+}
+
+/* The beat mark only means something while readings are arriving. */
+.hr:not([data-state="live"]) .hr__ring-dot {
+  animation: none;
+  opacity: 0.6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hr__ring-dot,
+  .hr__ring-fill {
+    animation: none;
+    transition: none;
+  }
+}

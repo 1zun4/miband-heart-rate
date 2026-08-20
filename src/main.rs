@@ -1,283 +1,258 @@
-use std::error::Error;
-use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
+//! Reads the heart rate a Xiaomi Smart Band broadcasts, shows it as a browser
+//! overlay, and optionally forwards it over OSC.
 
-use bluest::{btuuid::bluetooth_uuid_from_u16, Adapter, Device, Uuid};
+mod ble;
+mod cli;
+mod config;
+mod error;
+mod osc;
+mod setup;
+mod simulate;
+mod state;
+mod ui;
+mod web;
+
+use std::path::Path;
+use std::process::ExitCode;
+
 use clap::Parser;
-use dialoguer::{theme::ColorfulTheme, Confirm, Input};
-use futures_lite::stream::StreamExt;
-use rosc::{encoder, OscMessage, OscPacket, OscType};
-use serde::Serialize;
-use tokio::sync::watch::{self, Receiver, Sender};
-use warp::Filter;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info};
+use tracing_subscriber::EnvFilter;
 
-const HRS_UUID: Uuid = bluetooth_uuid_from_u16(0x180D);
-const HRM_UUID: Uuid = bluetooth_uuid_from_u16(0x2A37);
-
-/// MiBand Heart Rate Monitor with OSC support
-#[derive(Parser, Debug, Clone)]
-#[command(author, version, about, long_about = None)]
-struct Args {
-    /// Enable OSC output
-    #[arg(long, default_value_t = false)]
-    osc_enabled: bool,
-
-    /// OSC target IP address (e.g., Quest device IP)
-    #[arg(long, default_value = "192.168.1.100")]
-    osc_ip: String,
-
-    /// OSC target port
-    #[arg(long, default_value_t = 9000)]
-    osc_port: u16,
-
-    /// OSC address path
-    #[arg(long, default_value = "/avatar/parameters/HR")]
-    osc_address: String,
-
-    /// HTTP server port
-    #[arg(long, default_value_t = 3030)]
-    http_port: u16,
-}
-
-/// Interactive configuration wizard
-fn interactive_config() -> Args {
-    println!("\n=== MiBand Heart Rate Monitor - Configuration ===\n");
-    
-    // Ask about OSC
-    let osc_enabled = Confirm::with_theme(&ColorfulTheme::default())
-        .with_prompt("Enable OSC output to send heart rate data?")
-        .default(false)
-        .interact()
-        .unwrap_or(false);
-    
-    let mut args = Args {
-        osc_enabled,
-        osc_ip: String::from("192.168.1.100"),
-        osc_port: 9000,
-        osc_address: String::from("/avatar/parameters/HR"),
-        http_port: 3030,
-    };
-    
-    if osc_enabled {
-        println!("\n--- OSC Configuration ---");
-        
-        args.osc_ip = Input::with_theme(&ColorfulTheme::default())
-            .with_prompt("Enter OSC target device IP address (e.g., Quest device IP)")
-            .default(String::from("192.168.1.100"))
-            .interact_text()
-            .unwrap_or(String::from("192.168.1.100"));
-        
-        args.osc_port = Input::with_theme(&ColorfulTheme::default())
-            .with_prompt("Enter OSC port")
-            .default(9000)
-            .interact_text()
-            .unwrap_or(9000);
-        
-        let custom_address = Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt("Use custom OSC address? (default: /avatar/parameters/HR)")
-            .default(false)
-            .interact()
-            .unwrap_or(false);
-        
-        if custom_address {
-            args.osc_address = Input::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter OSC address")
-                .default(String::from("/avatar/parameters/HR"))
-                .interact_text()
-                .unwrap_or(String::from("/avatar/parameters/HR"));
-        }
-    }
-    
-    // Ask about HTTP port
-    let custom_http = Confirm::with_theme(&ColorfulTheme::default())
-        .with_prompt("Use custom HTTP port? (default: 3030)")
-        .default(false)
-        .interact()
-        .unwrap_or(false);
-    
-    if custom_http {
-        args.http_port = Input::with_theme(&ColorfulTheme::default())
-            .with_prompt("Enter HTTP server port")
-            .default(3030)
-            .interact_text()
-            .unwrap_or(3030);
-    }
-    
-    println!("\n==============================================\n");
-    args
-}
+use cli::Cli;
+use config::Config;
+use error::AppError;
+use state::{AppState, Link};
 
 #[tokio::main]
-async fn main() {
-    // Check if running with command line arguments
-    let has_cli_args = std::env::args().len() > 1;
-    
-    let args = if has_cli_args {
-        // Use command line arguments
-        Args::parse()
-    } else {
-        // Use interactive configuration
-        interactive_config()
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    init_logging(&cli);
+
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            ui::report(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging(cli: &Cli) {
+    // RUST_LOG wins when it is set, so a user can ask for something specific.
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cli.log_filter()));
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .compact()
+        .init();
+}
+
+async fn run(cli: Cli) -> Result<(), AppError> {
+    let config_path = match &cli.config {
+        Some(path) => path.clone(),
+        None => Config::default_path()?,
     };
-    
-    let args = Arc::new(args);
-    
-    println!("=== MiBand Heart Rate Monitor ===");
-    println!("HTTP Server: http://127.0.0.1:{}", args.http_port);
-    if args.osc_enabled {
-        println!("OSC Output: ENABLED");
-        println!("  Target: {}:{}", args.osc_ip, args.osc_port);
-        println!("  Address: {}", args.osc_address);
-    } else {
-        println!("OSC Output: DISABLED");
-    }
-    println!("==================================\n");
 
-    let (tx, rx) = watch::channel(HeartRate {
-        value: 0,
-        sensor_contact: None,
-    });
-    
-    let args_scanner = args.clone();
-    let args_server = args.clone();
-    
-    let result = tokio::join!(
-        ble_scanner(tx, args_scanner), 
-        web_server(rx, args_server)
-    );
-    println!("{result:?}");
-}
-
-#[derive(Serialize)]
-struct HeartRate {
-    value: u16,
-    sensor_contact: Option<bool>,
-}
-
-/// Send heart rate data via OSC protocol
-fn send_osc_heartrate(heart_rate: u16, args: &Args) {
-    if !args.osc_enabled {
-        return;
+    if cli.print_config_path {
+        println!("{}", config_path.display());
+        return Ok(());
     }
 
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        let target = format!("{}:{}", args.osc_ip, args.osc_port);
-        
-        let msg = OscMessage {
-            addr: args.osc_address.clone(),
-            args: vec![OscType::Int(heart_rate as i32)],
-        };
-        
-        let packet = OscPacket::Message(msg);
-        if let Ok(encoded) = encoder::encode(&packet) {
-            if socket.send_to(&encoded, &target).is_ok() {
-                println!("OSC sent: HR={} to {}", heart_rate, target);
+    ui::banner();
+
+    let mut config = load_or_set_up(&cli, &config_path).await?;
+    cli.overlay(&mut config);
+    config.validate()?;
+
+    let state = AppState::new(&config.widget);
+    let shutdown = CancellationToken::new();
+
+    // Bind the server before announcing anything, so a port clash is reported
+    // as a clear error instead of a URL that does not work.
+    let listener = web::bind(config.server.socket_addr()).await?;
+
+    summarise(&cli, &config);
+
+    let mut tasks = tokio::task::JoinSet::new();
+
+    tasks.spawn(announce(state.clone(), shutdown.clone()));
+
+    {
+        let state = state.clone();
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            if let Err(err) = web::serve(listener, state, shutdown.clone()).await {
+                ui::report(&err);
+                shutdown.cancel();
             }
-        }
+        });
     }
+
+    if config.osc.enabled {
+        let settings = config.osc.clone();
+        let state = state.clone();
+        let shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            if let Err(err) = osc::run(settings, state, shutdown.clone()).await {
+                ui::report(&err);
+                ui::warn("Carrying on without OSC.");
+            }
+        });
+    }
+
+    if cli.simulate {
+        tasks.spawn(simulate::run(state.clone(), shutdown.clone()));
+    } else {
+        let device = config
+            .device
+            .as_ref()
+            .expect("setup guarantees a device outside simulate mode")
+            .id
+            .clone();
+        let adapter = ble::adapter().await?;
+        tasks.spawn(ble::run(adapter, device, state.clone(), shutdown.clone()));
+    }
+
+    wait_for_stop(&shutdown).await;
+
+    ui::info("Stopping...");
+    shutdown.cancel();
+
+    // Give the tasks a moment to close their connections cleanly.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+
+    ui::ok("Stopped.");
+    Ok(())
 }
 
-async fn web_server(rx: Receiver<HeartRate>, args: Arc<Args>) -> Result<(), Box<dyn Error>> {
-    let root = warp::path::end().map(|| warp::reply::html(include_str!("../web/index.html")));
-    let heartrate = warp::path!("heartrate").then(move || {
-        let mut rx = rx.clone();
-        async move {
-            drop(rx.borrow_and_update());
-            rx.changed().await.unwrap();
-            warp::reply::json(&rx.borrow().value)
-        }
-    });
+/// Loads the saved settings, running the setup when there are none to load.
+async fn load_or_set_up(cli: &Cli, path: &Path) -> Result<Config, AppError> {
+    let stored = Config::load(path)?;
 
-    let socket_addr: SocketAddr = ([127, 0, 0, 1], args.http_port).into();
-    println!("Start listening at http://{socket_addr:?}");
+    // Simulated runs never touch Bluetooth, so they never need the setup.
+    if cli.simulate && !cli.reconfigure {
+        return Ok(stored.unwrap_or_default());
+    }
 
-    warp::serve(warp::get().and(root).or(heartrate))
-        .run(socket_addr)
-        .await;
-    Err("Server stopped".into())
+    let has_band = stored
+        .as_ref()
+        .is_some_and(|config| config.device.is_some());
+    if has_band && !cli.reconfigure {
+        debug!(path = %path.display(), "using the saved settings");
+        return Ok(stored.unwrap_or_default());
+    }
+
+    let adapter = ble::adapter().await?;
+    let configured = setup::run(&adapter, stored.unwrap_or_default()).await?;
+
+    configured.save(path)?;
+    ui::heading("Ready");
+    ui::ok(format!("Settings saved to {}", path.display()));
+
+    Ok(configured)
 }
 
-async fn ble_scanner(tx: Sender<HeartRate>, args: Arc<Args>) -> Result<(), Box<dyn Error>> {
-    let adapter = Adapter::default()
-        .await
-        .ok_or("Bluetooth adapter not found")
-        .unwrap();
-    adapter.wait_available().await.unwrap();
+/// Prints what is about to happen, once, before the tasks start.
+fn summarise(cli: &Cli, config: &Config) {
+    ui::heading("Running");
+
+    ui::field("Widget", config.server.url());
+
+    if config.osc.enabled {
+        ui::field(
+            "OSC",
+            format!("{} to {}", config.osc.address, config.osc.target()),
+        );
+    } else {
+        ui::field("OSC", "off");
+    }
+
+    if cli.simulate {
+        ui::field("Source", "made-up readings (--simulate)");
+    } else {
+        let band = config
+            .device
+            .as_ref()
+            .and_then(|device| device.name.clone())
+            .unwrap_or_else(|| "your band".to_string());
+        ui::field("Band", band);
+    }
+
+    println!();
+    ui::detail("Add the widget address as a Browser Source in OBS.");
+    ui::detail("Press Ctrl+C to stop.");
+    println!();
+}
+
+/// Turns connection changes into one readable line each.
+async fn announce(state: AppState, shutdown: CancellationToken) {
+    let mut events = state.subscribe();
+    let mut reported: Option<Link> = None;
+    let mut seen_a_reading = false;
 
     loop {
-        let device = {
-            let connected_heart_rate_devices =
-                adapter.connected_devices_with_services(&[HRS_UUID]).await?;
-            if let Some(device) = connected_heart_rate_devices.into_iter().next() {
-                device
-            } else {
-                println!("Starting scan");
-                let mut scan = adapter.discover_devices(&[HRS_UUID]).await?;
-
-                println!("Scan started");
-                let device = scan.next().await.unwrap()?;
-
-                println!("Found Device: [{}] {:?}", device, device.name_async().await);
-                device
-            }
+        let event = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            event = events.recv() => event,
         };
 
-        if let Err(err) = handle_device(&adapter, &device, &tx, &args).await {
-            println!("Connection error: {err:?}");
+        match event {
+            Ok(state::Event::Link(snapshot)) => {
+                if reported.as_ref() == Some(&snapshot.link) {
+                    continue;
+                }
+                describe(&snapshot.link);
+                reported = Some(snapshot.link.clone());
+            }
+            Ok(state::Event::Sample(snapshot)) => {
+                if !seen_a_reading && let Some(sample) = snapshot.current {
+                    seen_a_reading = true;
+                    ui::ok(format!("Receiving readings ({} bpm).", sample.bpm));
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
 }
 
-async fn handle_device(
-    adapter: &Adapter,
-    device: &Device,
-    tx: &Sender<HeartRate>,
-    args: &Args,
-) -> Result<(), Box<dyn Error>> {
-    // Connect
-    if !device.is_connected().await {
-        println!("Connecting device: {}", device.id());
-        adapter.connect_device(&device).await?;
+fn describe(link: &Link) {
+    match link {
+        Link::Idle => {}
+        Link::Scanning => ui::info("Looking for your band..."),
+        Link::Connecting => ui::info("Connecting to your band..."),
+        Link::Streaming => info!("connected"),
+        Link::Simulated => {}
+        Link::Reconnecting {
+            attempt,
+            retry_in_seconds,
+        } => ui::warn(format!(
+            "Lost the band. Trying again in {retry_in_seconds} s (attempt {attempt})."
+        )),
+        Link::Failed { reason } => ui::warn(format!("Not connected: {reason}.")),
     }
+}
 
-    // Discover services
-    let heart_rate_services = device.discover_services_with_uuid(HRS_UUID).await?;
-    let heart_rate_service = heart_rate_services
-        .first()
-        .ok_or("Device should has one heart rate service at least")?;
-
-    // Discover
-    let heart_rate_measurements = heart_rate_service
-        .discover_characteristics_with_uuid(HRM_UUID)
-        .await?;
-    let heart_rate_measurement = heart_rate_measurements
-        .first()
-        .ok_or("HeartRateService should has one heart rate measurement characteristic at least")?;
-
-    let mut updates = heart_rate_measurement.notify().await?;
-    while let Some(Ok(heart_rate)) = updates.next().await {
-        let flag = *heart_rate.get(0).ok_or("No flag")?;
-
-        // Heart Rate Value Format
-        let mut heart_rate_value = *heart_rate.get(1).ok_or("No heart rate u8")? as u16;
-        if flag & 0b00001 != 0 {
-            heart_rate_value |= (*heart_rate.get(2).ok_or("No heart rate u16")? as u16) << 8;
+/// Waits for Ctrl+C, or for something else to have asked everything to stop.
+async fn wait_for_stop(shutdown: &CancellationToken) {
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        result = tokio::signal::ctrl_c() => {
+            if let Err(err) = result {
+                // Without a signal handler there is nothing to wait for, so
+                // stopping now is better than hanging forever.
+                ui::warn(format!("Could not listen for Ctrl+C: {err}"));
+            }
+            println!();
         }
-
-        // Sensor Contact Supported
-        let mut sensor_contact = None;
-        if flag & 0b00100 != 0 {
-            sensor_contact = Some(flag & 0b00010 != 0)
-        }
-        println!("HeartRateValue: {heart_rate_value}, SensorContactDetected: {sensor_contact:?}");
-        
-        // Send OSC data
-        send_osc_heartrate(heart_rate_value, args);
-        
-        tx.send(HeartRate {
-            value: heart_rate_value,
-            sensor_contact,
-        })?;
     }
-    Err("No longer heart rate notify".into())
 }
