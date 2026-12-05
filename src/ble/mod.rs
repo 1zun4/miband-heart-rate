@@ -117,7 +117,7 @@ impl Found {
 
 /// Opens the system Bluetooth adapter and waits for it to be usable.
 pub async fn adapter() -> Result<Adapter, BleError> {
-    let adapter = Adapter::default().await.ok_or(BleError::NoAdapter)?;
+    let adapter = Adapter::default().await.map_err(|_| BleError::NoAdapter)?;
     adapter
         .wait_available()
         .await

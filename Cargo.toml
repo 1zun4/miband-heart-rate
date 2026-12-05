@@ -49,7 +49,7 @@ path = "src/main.rs"
 required-features = ["app"]
 
 [dependencies]
-bluest = "0.6.9"
+bluest = "0.7.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 thiserror = "2.0"
 tokio = { version = "1.45.1", features = ["macros", "time"] }
