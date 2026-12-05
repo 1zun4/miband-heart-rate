@@ -11,9 +11,9 @@ use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::config;
-use crate::error::OscError;
-use crate::state::{AppState, Event};
+use crate::app::config;
+use crate::app::error::OscError;
+use crate::app::state::{AppState, Event};
 
 /// How long to stay quiet after complaining about a send failure, so that an
 /// unreachable target does not produce a line per heartbeat.

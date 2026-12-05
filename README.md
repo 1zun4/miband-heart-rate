@@ -220,6 +220,35 @@ the same address in OBS.
 receiving program expects, and that a firewall is not in the way. Run with
 `-v` to see what is being sent.
 
+## Use as a library
+
+Without default features the crate is only the Bluetooth part: find a band,
+connect, and get readings and connection changes until cancelled.
+
+```toml
+[dependencies]
+miband-heart-rate = { git = "https://github.com/1zun4/miband-heart-rate", tag = "v0.1.0", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+use miband_heart_rate::{BleError, CancellationToken, SCAN_TIMEOUT, Update, adapter, discover, run};
+
+#[tokio::main]
+async fn main() -> Result<(), BleError> {
+    let adapter = adapter().await?;
+    let found = discover(&adapter, SCAN_TIMEOUT).await?;
+    let band = found.into_iter().next().ok_or(BleError::DeviceNotFound)?;
+
+    run(adapter, band.into(), CancellationToken::new(), |update| match update {
+        Update::Reading { bpm, .. } => println!("{bpm} bpm"),
+        Update::Link(link) => println!("{link:?}"),
+    })
+    .await;
+    Ok(())
+}
+```
+
 ## Working on it
 
 `--simulate` runs everything except Bluetooth, feeding the widget made-up

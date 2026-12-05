@@ -14,12 +14,12 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::error;
 
-use crate::state::{AppState, Event, Snapshot};
+use crate::app::state::{AppState, Event, Snapshot};
 
 use super::templates;
 
-const WIDGET_CSS: &str = include_str!("../../assets/widget.css");
-const WIDGET_JS: &str = include_str!("../../assets/widget.js");
+const WIDGET_CSS: &str = include_str!("../../../assets/widget.css");
+const WIDGET_JS: &str = include_str!("../../../assets/widget.js");
 
 /// Browser sources are long-lived; never let them hold on to a stale asset.
 const NO_STORE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-store");

@@ -206,6 +206,35 @@ address = "/avatar/parameters/HR"
 **OSC 收不到数据。** 确认地址和端口与接收程序一致，并且没有被防火墙挡住。加上
 `-v` 运行可以看到发送情况。
 
+## 作为库使用
+
+关闭默认特性后，本 crate 只包含蓝牙部分：查找手环、连接，并在取消之前持续
+收到读数和连接状态变化。
+
+```toml
+[dependencies]
+miband-heart-rate = { git = "https://github.com/1zun4/miband-heart-rate", tag = "v0.1.0", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+```rust
+use miband_heart_rate::{BleError, CancellationToken, SCAN_TIMEOUT, Update, adapter, discover, run};
+
+#[tokio::main]
+async fn main() -> Result<(), BleError> {
+    let adapter = adapter().await?;
+    let found = discover(&adapter, SCAN_TIMEOUT).await?;
+    let band = found.into_iter().next().ok_or(BleError::DeviceNotFound)?;
+
+    run(adapter, band.into(), CancellationToken::new(), |update| match update {
+        Update::Reading { bpm, .. } => println!("{bpm} bpm"),
+        Update::Link(link) => println!("{link:?}"),
+    })
+    .await;
+    Ok(())
+}
+```
+
 ## 参与开发
 
 `--simulate` 会运行除蓝牙以外的所有部分，用模拟读数驱动挂件。它不需要手环也

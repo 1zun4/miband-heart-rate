@@ -1,16 +1,7 @@
 //! Reads the heart rate a Xiaomi Smart Band broadcasts, shows it as a browser
 //! overlay, and optionally forwards it over OSC.
 
-mod ble;
-mod cli;
-mod config;
-mod error;
-mod osc;
-mod setup;
-mod simulate;
-mod state;
-mod ui;
-mod web;
+mod app;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -20,10 +11,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
 
-use cli::Cli;
-use config::Config;
-use error::AppError;
-use state::{AppState, Link};
+use app::cli::Cli;
+use app::config::Config;
+use app::error::AppError;
+use app::state::{self, AppState};
+use app::{osc, setup, simulate, ui, web};
+use miband_heart_rate::{self as ble, Link, Update};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -117,7 +110,16 @@ async fn run(cli: Cli) -> Result<(), AppError> {
             name: saved.name.clone(),
         };
         let adapter = ble::adapter().await?;
-        tasks.spawn(ble::run(adapter, target, state.clone(), shutdown.clone()));
+        let state = state.clone();
+        tasks.spawn(ble::run(
+            adapter,
+            target,
+            shutdown.clone(),
+            move |update| match update {
+                Update::Link(link) => state.set_link(link),
+                Update::Reading { bpm, contact } => state.push_sample(bpm, contact),
+            },
+        ));
     }
 
     wait_for_stop(&shutdown).await;

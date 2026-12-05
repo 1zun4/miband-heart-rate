@@ -4,6 +4,7 @@
 //! until something goes wrong, then back off and try again. Every failure is
 //! classified so the wait before the next attempt matches the reason.
 
+pub mod error;
 pub mod measurement;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,10 +15,8 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::error::{BleError, classify};
-use crate::state::{AppState, Link};
-
-use measurement::Measurement;
+use error::{BleError, classify};
+use measurement::{Contact, Measurement};
 
 /// How long the setup waits for a band to show up.
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -55,11 +54,55 @@ pub struct Target {
     pub name: Option<String>,
 }
 
+/// What the BLE side is currently doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(tag = "state", rename_all = "kebab-case")
+)]
+pub enum Link {
+    /// Nothing has started yet.
+    Idle,
+    /// Looking for a band.
+    Scanning,
+    /// A band was found and is being connected to.
+    Connecting,
+    /// Connected and receiving readings.
+    Streaming,
+    /// Connected, but the band is sending nothing usable. It reports zero
+    /// while it cannot find a pulse, which is what happens when it is not
+    /// being worn.
+    Searching,
+    /// The connection dropped and will be retried.
+    Reconnecting { attempt: u32, retry_in_seconds: u64 },
+    /// Gave up. The reason is written for a person to read.
+    Failed { reason: String },
+    /// Readings are synthetic, because --simulate was passed.
+    Simulated,
+}
+
+/// Something [`run`] reports as it happens.
+#[derive(Debug, Clone)]
+pub enum Update {
+    Link(Link),
+    Reading { bpm: u16, contact: Contact },
+}
+
 /// A band found while scanning.
 #[derive(Debug, Clone)]
 pub struct Found {
     pub id: DeviceId,
     pub name: Option<String>,
+}
+
+impl From<Found> for Target {
+    fn from(found: Found) -> Self {
+        Self {
+            id: found.id,
+            name: found.name,
+        }
+    }
 }
 
 impl Found {
@@ -233,24 +276,33 @@ pub async fn first_reading(device: &Device, timeout: Duration) -> Result<u16, Bl
 }
 
 /// Reads from the band until told to stop, reconnecting as often as needed.
-pub async fn run(adapter: Adapter, target: Target, state: AppState, shutdown: CancellationToken) {
+pub async fn run(
+    adapter: Adapter,
+    target: Target,
+    shutdown: CancellationToken,
+    on_update: impl FnMut(Update),
+) {
     let mut backoff = Backoff::default();
+    let mut reporter = Reporter {
+        last: None,
+        on_update,
+    };
 
     loop {
         if shutdown.is_cancelled() {
             return;
         }
 
-        match session(&adapter, &target, &state, &shutdown).await {
+        match session(&adapter, &target, &mut reporter, &shutdown).await {
             Ok(Ended::Shutdown) => {
-                state.set_link(Link::Idle);
+                reporter.set_link(Link::Idle);
                 return;
             }
             Ok(Ended::LinkLost) => {
                 warn!("the band stopped sending readings");
             }
             Err(BleError::AdapterUnavailable) => {
-                state.set_link(Link::Failed {
+                reporter.set_link(Link::Failed {
                     reason: "Bluetooth is switched off".into(),
                 });
                 warn!("Bluetooth is unavailable, waiting for it to come back");
@@ -262,7 +314,7 @@ pub async fn run(adapter: Adapter, target: Target, state: AppState, shutdown: Ca
             Err(err) => {
                 warn!(%err, "could not reach the band");
                 if matches!(err, BleError::NotAuthorized) {
-                    state.set_link(Link::Failed {
+                    reporter.set_link(Link::Failed {
                         reason: "the band is not paired with this computer".into(),
                     });
                 }
@@ -270,7 +322,7 @@ pub async fn run(adapter: Adapter, target: Target, state: AppState, shutdown: Ca
         }
 
         let delay = backoff.next();
-        state.set_link(Link::Reconnecting {
+        reporter.set_link(Link::Reconnecting {
             attempt: backoff.attempt,
             retry_in_seconds: delay.as_secs().max(1),
         });
@@ -283,7 +335,7 @@ pub async fn run(adapter: Adapter, target: Target, state: AppState, shutdown: Ca
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                state.set_link(Link::Idle);
+                reporter.set_link(Link::Idle);
                 return;
             }
             () = tokio::time::sleep(delay) => {}
@@ -302,11 +354,11 @@ enum Ended {
 async fn session(
     adapter: &Adapter,
     target: &Target,
-    state: &AppState,
+    reporter: &mut Reporter<impl FnMut(Update)>,
     shutdown: &CancellationToken,
 ) -> Result<Ended, BleError> {
-    state.set_link(Link::Connecting);
-    let device = resolve(adapter, target, state).await?;
+    reporter.set_link(Link::Connecting);
+    let device = resolve(adapter, target, reporter).await?;
 
     if !device.is_connected().await {
         tokio::time::timeout(CONNECT_TIMEOUT, adapter.connect_device(&device))
@@ -330,7 +382,7 @@ async fn session(
     };
 
     info!(device = %device.id(), "receiving heart rate readings");
-    state.set_link(Link::Streaming);
+    reporter.set_link(Link::Streaming);
 
     let outcome = loop {
         let next = tokio::select! {
@@ -364,7 +416,7 @@ async fn session(
         };
 
         match next {
-            Some(Ok(payload)) => handle_payload(&payload, state),
+            Some(Ok(payload)) => handle_payload(&payload, reporter),
             // One bad packet is not worth dropping the connection over.
             Some(Err(err)) => warn!(%err, "a notification could not be read"),
             None => break Ended::LinkLost,
@@ -379,26 +431,26 @@ async fn session(
     Ok(outcome)
 }
 
-fn handle_payload(payload: &[u8], state: &AppState) {
+fn handle_payload(payload: &[u8], reporter: &mut Reporter<impl FnMut(Update)>) {
     match measurement::parse(payload) {
-        Ok(reading) => record(reading, state),
+        Ok(reading) => record(reading, reporter),
         Err(err) => debug!(%err, payload = ?payload, "ignoring a malformed notification"),
     }
 }
 
-fn record(reading: Measurement, state: &AppState) {
+fn record(reading: Measurement, reporter: &mut Reporter<impl FnMut(Update)>) {
     if !reading.is_plausible() {
         // Bands send zero while they hunt for a pulse, which is what a band
         // sitting on a desk sends forever. Publishing it would make the widget
         // flash zero, and dropping it silently would leave both the widget and
         // the console claiming everything is fine.
         debug!(bpm = reading.bpm, "ignoring an implausible reading");
-        state.set_link(Link::Searching);
+        reporter.set_link(Link::Searching);
         return;
     }
 
-    state.set_link(Link::Streaming);
-    state.push_sample(reading.bpm, reading.contact);
+    reporter.set_link(Link::Streaming);
+    reporter.push_sample(reading.bpm, reading.contact);
 }
 
 /// Finds the saved band, falling back to a scan when it cannot be opened
@@ -407,7 +459,11 @@ fn record(reading: Measurement, state: &AppState) {
 /// The fallback only accepts a device that is recognisably the same band. A
 /// heart rate monitor belonging to someone else in the room is a real
 /// possibility, and silently streaming from it would be worse than failing.
-async fn resolve(adapter: &Adapter, target: &Target, state: &AppState) -> Result<Device, BleError> {
+async fn resolve(
+    adapter: &Adapter,
+    target: &Target,
+    reporter: &mut Reporter<impl FnMut(Update)>,
+) -> Result<Device, BleError> {
     match tokio::time::timeout(OPEN_TIMEOUT, adapter.open_device(&target.id)).await {
         Ok(Ok(device)) => return Ok(device),
         Ok(Err(err)) => debug!(%err, "could not open the saved device"),
@@ -415,7 +471,7 @@ async fn resolve(adapter: &Adapter, target: &Target, state: &AppState) -> Result
     }
 
     debug!("scanning for the band instead");
-    state.set_link(Link::Scanning);
+    reporter.set_link(Link::Scanning);
 
     let found = discover(adapter, SCAN_TIMEOUT).await?;
 
@@ -464,6 +520,25 @@ async fn measurement_characteristic(device: &Device) -> Result<Characteristic, B
     }
 
     Ok(characteristic.clone())
+}
+
+struct Reporter<F> {
+    last: Option<Link>,
+    on_update: F,
+}
+
+impl<F: FnMut(Update)> Reporter<F> {
+    fn set_link(&mut self, link: Link) {
+        if self.last.as_ref() == Some(&link) {
+            return;
+        }
+        self.last = Some(link.clone());
+        (self.on_update)(Update::Link(link));
+    }
+
+    fn push_sample(&mut self, bpm: u16, contact: Contact) {
+        (self.on_update)(Update::Reading { bpm, contact });
+    }
 }
 
 /// Exponential backoff with jitter, so a band that is out of range does not

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use bluest::DeviceId;
 use serde::{Deserialize, Serialize};
 
-use crate::error::ConfigError;
+use crate::app::error::ConfigError;
 
 /// Smallest history window the widget will accept, in seconds.
 pub const MIN_HISTORY_SECONDS: u32 = 10;

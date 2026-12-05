@@ -8,8 +8,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::ble::measurement::Contact;
-use crate::state::{AppState, Link};
+use crate::app::state::AppState;
+use miband_heart_rate::Link;
+use miband_heart_rate::measurement::Contact;
 
 /// Bands report about once a second.
 const INTERVAL: Duration = Duration::from_secs(1);

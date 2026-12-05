@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use console::{Term, style};
 
-use crate::error::Explain;
+use miband_heart_rate::Explain;
 
 /// Prints the program name and version as a heading.
 pub fn banner() {

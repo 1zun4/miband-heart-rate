@@ -2,7 +2,7 @@
 
 use askama::Template;
 
-use crate::state::{Settings, WidgetState};
+use crate::app::state::{Settings, WidgetState};
 
 /// The widget itself.
 ///

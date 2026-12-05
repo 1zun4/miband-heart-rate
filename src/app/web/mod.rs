@@ -9,8 +9,8 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::error::ServeError;
-use crate::state::AppState;
+use crate::app::error::ServeError;
+use crate::app::state::AppState;
 
 pub use routes::router;
 
@@ -50,9 +50,9 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    use crate::ble::measurement::Contact;
-    use crate::config;
-    use crate::state::Link;
+    use crate::app::config;
+    use miband_heart_rate::Link;
+    use miband_heart_rate::measurement::Contact;
 
     fn state() -> AppState {
         AppState::new(&config::Widget {

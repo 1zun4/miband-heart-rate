@@ -5,7 +5,6 @@
 
 use std::time::Duration;
 
-use serde::Serialize;
 use thiserror::Error;
 
 /// Below this a reading is treated as a sensor artefact rather than a pulse.
@@ -20,8 +19,12 @@ const FLAG_ENERGY_EXPENDED: u8 = 1 << 3;
 const FLAG_RR_INTERVALS: u8 = 1 << 4;
 
 /// Whether the band can tell it is being worn, and if so, whether it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum Contact {
     /// The band does not report contact at all.
     Unknown,

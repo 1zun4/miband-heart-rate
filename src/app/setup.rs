@@ -9,12 +9,12 @@ use std::time::Duration;
 use bluest::Adapter;
 use dialoguer::theme::ColorfulTheme;
 use dialoguer::{Confirm, Input, Select};
+use miband_heart_rate::{self as ble, Pairing};
 use tokio::net::TcpListener;
 
-use crate::ble::{self, Pairing};
-use crate::config::{Config, Device};
-use crate::error::SetupError;
-use crate::ui;
+use crate::app::config::{Config, Device};
+use crate::app::error::SetupError;
+use crate::app::ui;
 
 const STEPS: usize = 4;
 /// A band that is sharing sends a reading every second or so.

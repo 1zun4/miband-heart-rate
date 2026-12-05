@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::ble::measurement::Contact;
-use crate::config;
+use crate::app::config;
+use miband_heart_rate::Link;
+use miband_heart_rate::measurement::Contact;
 
 /// How many samples to keep per second of history before older ones are
 /// dropped. Bands send roughly one per second; this leaves generous headroom
@@ -32,36 +33,6 @@ pub struct Sample {
     pub contact: Contact,
     /// Milliseconds since the Unix epoch.
     pub t: u64,
-}
-
-/// What the BLE side is currently doing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "state", rename_all = "kebab-case")]
-pub enum Link {
-    /// Nothing has started yet.
-    Idle,
-    /// Looking for a band.
-    Scanning,
-    /// A band was found and is being connected to.
-    Connecting,
-    /// Connected and receiving readings.
-    Streaming,
-    /// Connected, but the band is sending nothing usable. It reports zero
-    /// while it cannot find a pulse, which is what happens when it is not
-    /// being worn.
-    Searching,
-    /// The connection dropped and will be retried.
-    Reconnecting { attempt: u32, retry_in_seconds: u64 },
-    /// Gave up. The reason is written for a person to read.
-    Failed { reason: String },
-    /// Readings are synthetic, because --simulate was passed.
-    Simulated,
-}
-
-impl Link {
-    fn is_live(&self) -> bool {
-        matches!(self, Self::Streaming | Self::Simulated)
-    }
 }
 
 /// What the widget should show. Derived from the link plus how old the last
@@ -247,7 +218,7 @@ impl AppState {
             return WidgetState::NoContact;
         }
 
-        if !link.is_live() {
+        if !matches!(link, Link::Streaming | Link::Simulated) {
             return WidgetState::Offline;
         }
 

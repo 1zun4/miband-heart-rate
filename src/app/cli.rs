@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
 
-use crate::config::Config;
+use crate::app::config::Config;
 
 #[derive(Debug, Parser)]
 #[command(
